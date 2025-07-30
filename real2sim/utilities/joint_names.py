@@ -684,3 +684,10 @@ SMPL_45_KEYPOINTS = SMPL_KEYPOINTS + [
     'right_ring',
     'right_pinky',
 ]
+
+# SMPLX_49_KEYPOINTS = SMPL_45_KEYPOINTS + [
+#     'jaw',
+#     'left_eye_smplhf',
+#     'right_eye_smplhf',
+#     'left_index1',
+# ]
