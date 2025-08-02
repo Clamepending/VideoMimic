@@ -151,14 +151,29 @@ class SmplShaped:
         # assert local_quats.shape == (23, 4), local_quats.shape
         parent_indices = self.body_model.parent_indices
         (num_joints,) = parent_indices.shape[-1:]
-        num_active_joints, _ = local_quats.shape[-2:]
-        assert local_quats.shape[-1] == 4
+        # Handle both SO3 objects and arrays
+        if hasattr(local_quats, 'wxyz'):
+            # local_quats is a SO3 object
+            num_active_joints, _ = local_quats.wxyz.shape[-2:]
+            assert local_quats.wxyz.shape[-1] == 4
+        else:
+            # local_quats is an array
+            num_active_joints, _ = local_quats.shape[-2:]
+            assert local_quats.shape[-1] == 4
         assert num_active_joints <= num_joints
         assert self.t_parent_joint.shape[-2:] == (num_joints, 3)
 
         # Get relative transforms.
+        # Handle both SO3 objects and arrays for local_quats
+        if hasattr(local_quats, 'wxyz'):
+            # local_quats is a SO3 object, use its wxyz attribute
+            local_quats_array = local_quats.wxyz
+        else:
+            # local_quats is an array
+            local_quats_array = local_quats
+            
         Ts_parent_child = broadcasting_cat(
-            [local_quats, self.t_parent_joint[..., :num_active_joints, :]], axis=-1
+            [local_quats_array, self.t_parent_joint[..., :num_active_joints, :]], axis=-1
         )
         assert Ts_parent_child.shape[-2:] == (num_active_joints, 7)
 
@@ -235,8 +250,16 @@ class SmplShapedAndPosed:
         )
 
     def lbs(self) -> SmplMesh:
+        # Handle both SO3 objects and arrays for local_quats
+        if hasattr(self.local_quats, 'wxyz'):
+            # local_quats is a SO3 object, use its wxyz attribute
+            local_quats_shape = self.local_quats.wxyz.shape
+        else:
+            # local_quats is an array
+            local_quats_shape = self.local_quats.shape
+            
         assert (
-            self.local_quats.shape[0]
+            local_quats_shape[0]
             == self.shaped_model.body_model.parent_indices.shape[0]
         ), "It looks like only a partial set of joint rotations was passed into `with_pose()`. We need all of them for LBS."
 

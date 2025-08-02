@@ -155,7 +155,7 @@ def run_jax_alignment(
     max_humans: int = 5,
     vis: bool = False,
     use_motion_prob: bool = False,
-    num_iterations: int = 300,
+    num_iterations: int = 5, # was 300, changed to 5 for testing
     root_3d_trans_alignment_weight: float = 1.0,
     pose2d_alignment_weight: float = 500.0,
     smoothness_weight: float = 0.5,
@@ -732,7 +732,14 @@ def run_jax_alignment(
                     init_global_orient_np[p_idx, f_idx] = global_orient.squeeze(0).detach().cpu().numpy()
 
                     smpl_betas_np[p_idx, f_idx] = smpl_params['betas']
-                    smpl_body_pose_np[p_idx, f_idx] = smpl_params['body_pose']
+                    if use_smplx:
+                        # For SMPL-X, ensure we only take the first 21 joints
+                        body_pose = smpl_params['body_pose']
+                        if body_pose.shape[0] > 21:
+                            body_pose = body_pose[:21]
+                        smpl_body_pose_np[p_idx, f_idx] = body_pose
+                    else:
+                        smpl_body_pose_np[p_idx, f_idx] = smpl_params['body_pose']
 
     # After the loops that populate smpl_joints_np, megasam_joints_np, joint_confidences_np, init_global_orient_np
     valid_mask = person_frame_mask_np.astype(np.float32)  # Create a mask of valid frames
@@ -873,6 +880,7 @@ def run_jax_alignment(
         local_pose_smooth_wt=local_pose_smooth_weight,
         use_residual_root_rot=optimize_root_rotation,
         use_local_pose=optimize_local_pose,
+        use_smplx=use_smplx,
     )
 
     # optimized_scale: scala
@@ -890,8 +898,19 @@ def run_jax_alignment(
         optimized_root_rotations = optimized_root_rotations.as_matrix() # (1, num_frames, 3 , 3)
         optimized_root_rotations = np.array(optimized_root_rotations)
     if optimized_local_poses is not None:
-        optimized_local_poses = jaxlie.SO3(optimized_local_poses) @ jaxlie.SO3.from_matrix(smpl_body_pose)
-        optimized_local_poses = optimized_local_poses.as_matrix() # (num_persons, num_frames, 23, 3, 3)
+        if use_smplx:
+            # For SMPL-X, the optimization returns 23-joint poses (due to hardcoded LocalPoseVar)
+            # but we need 21 joints. Truncate the optimized poses to 21 joints.
+            optimized_local_poses = optimized_local_poses[:, :, :21, :]  # (num_persons, num_frames, 21, 4)
+            
+            # Now both optimized poses and initial poses have 21 joints
+            optimized_local_poses = jaxlie.SO3(optimized_local_poses) @ jaxlie.SO3.from_matrix(smpl_body_pose)
+            optimized_local_poses = optimized_local_poses.as_matrix()  # (num_persons, num_frames, 21, 3, 3)
+        else:
+            # Standard SMPL case - 23 joints
+            optimized_local_poses = jaxlie.SO3(optimized_local_poses) @ jaxlie.SO3.from_matrix(smpl_body_pose)
+            optimized_local_poses = optimized_local_poses.as_matrix()  # (num_persons, num_frames, 23, 3, 3)
+        
         optimized_local_poses = np.array(optimized_local_poses)
 
     # Apply optimized scale and translations
@@ -940,10 +959,10 @@ def run_jax_alignment(
 
                     if optimized_local_poses is not None:
                         # Save the optimized local pose
-                        new_body_pose = optimized_local_poses[p_idx, f_idx] # (23, 3, 3)
-
+                        new_body_pose = optimized_local_poses[p_idx, f_idx] # (23, 3, 3) for SMPL, (21, 3, 3) for SMPL-X
+                        
                         human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['body_pose'] = \
-                            torch.tensor(new_body_pose, device='cuda').float() # (23, 3, 3)
+                            torch.tensor(new_body_pose, device='cuda').float()
     
     # Naive One Euro Filter, SO(3) is gaurantted through 6d rot -> SO(3) matrix conversion; TODO: Use SLERP for rotations
     # Caution; assumes all human frames are present or at least consecutive

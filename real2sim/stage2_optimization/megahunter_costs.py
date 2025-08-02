@@ -177,7 +177,7 @@ def projected_alignment_cost_with_residual_root_rotation(
     return residual.flatten() * wt
 
 
-def local_pose_alignment_cost(
+def local_pose_alignment_cost_smpl(
     vals: jaxls.VarValues,
     var_scale: ScaleVar,
     var_local_pose: LocalPoseVar,
@@ -204,11 +204,66 @@ def local_pose_alignment_cost(
     else:
         R_root = jaxlie.SO3.from_matrix(init_root_R)
 
+    # SMPL case - direct pose application
     local_quats = jaxlie.SO3(vals[var_local_pose]) @ jaxlie.SO3.from_matrix(init_body_pose)
 
     shaped_with_pose = shaped_body.with_pose(
         T_world_root=jaxlie.SE3.from_rotation(R_root).wxyz_xyz,
         local_quats=local_quats.wxyz,
+    )
+
+    new_idx = [i - 1 for i in smpl_main_body_joint_idx]  # model has no pelvis joint
+    smpl_joints_world = shaped_with_pose.Ts_world_joint[new_idx, -3:]
+
+    residual = (pc - smpl_joints_world) * joint_conf[:, None]
+    return residual.flatten() * wt
+
+
+def local_pose_alignment_cost_smplx(
+    vals: jaxls.VarValues,
+    var_scale: ScaleVar,
+    var_local_pose: LocalPoseVar,
+    init_body_pose: jnp.ndarray,
+    var_root_r: RootRotationVar | None,
+    init_root_R: jnp.ndarray,
+    shaped_body: SmplShaped,
+    pc_joints: jnp.ndarray,
+    joint_conf: jnp.ndarray,
+    wt: float = 1.0,
+    use_residual_root_rot: jnp.ndarray = False,
+):
+    scale = vals[var_scale][0]
+    pc = pc_joints * jax.lax.stop_gradient(scale)
+
+    # root-centre pc
+    lhip = coco_main_body_joint_names.index("left_hip")
+    rhip = coco_main_body_joint_names.index("right_hip")
+    pelvis = (pc[lhip] + pc[rhip]) / 2.0
+    pc -= pelvis[None, :]
+
+    if isinstance(use_residual_root_rot, jnp.ndarray):
+        R_root = jaxlie.SO3(vals[var_root_r]) @ jaxlie.SO3.from_matrix(init_root_R)
+    else:
+        R_root = jaxlie.SO3.from_matrix(init_root_R)
+
+    # SMPL-X case - handle shape mismatch between SMPL-X (21 joints) and SMPL (23/25 joints)
+    n_joints = init_body_pose.shape[0]
+    n_pose = vals[var_local_pose].shape[0]
+    n_pad = n_joints - n_pose
+    identity_rot = jaxlie.SO3.identity().wxyz
+    if n_pad > 0:
+        padding = jnp.tile(identity_rot[None, :], (n_pad, 1))
+        padded_pose = jnp.concatenate([vals[var_local_pose], padding], axis=0)
+    elif n_pad < 0:
+        padded_pose = vals[var_local_pose][:n_joints]
+    else:
+        padded_pose = vals[var_local_pose]
+    # Convert to SO3 and apply to the full SMPL pose
+    local_quats = jaxlie.SO3(padded_pose) @ jaxlie.SO3.from_matrix(init_body_pose)
+
+    shaped_with_pose = shaped_body.with_pose(
+        T_world_root=jaxlie.SE3.from_rotation(R_root).wxyz_xyz,
+        local_quats=local_quats,
     )
 
     new_idx = [i - 1 for i in smpl_main_body_joint_idx]  # model has no pelvis joint
@@ -257,7 +312,7 @@ def root_translation_regularization_cost(
 # -------------------------------------------------------------------------- #
 # High-level optimiser (identical logic, only module refs changed)
 # -------------------------------------------------------------------------- #
-@partial(jax.jit, static_argnames=["num_iterations", "use_residual_root_rot", "use_local_pose"])
+@partial(jax.jit, static_argnames=["num_iterations", "use_residual_root_rot", "use_local_pose", "use_smplx"])
 def optimize_world_and_humans(
     smpl_models_with_shape: Tuple[SmplShaped],
     smpl_joints: jax.Array,
@@ -281,7 +336,8 @@ def optimize_world_and_humans(
     res_rot_smooth_wt: float = 1.0,
     local_pose_smooth_wt: float = 1.0,
     use_residual_root_rot: jdc.Static[bool] = False,
-    use_local_pose: jdc.Static[bool] = False
+    use_local_pose: jdc.Static[bool] = False,
+    use_smplx: jdc.Static[bool] = False
 ):
     num_p, num_f, _, _ = smpl_joints.shape
 
@@ -396,23 +452,43 @@ def optimize_world_and_humans(
             for f in range(num_f):
                 flag = jnp.ones(1) if use_residual_root_rot else False
                 root_r = var_rr[p][f] if use_residual_root_rot else None
-                costs.append(
-                    jaxls.Cost(
-                        local_pose_alignment_cost,
-                        (
-                            var_scale,
-                            var_lp[p][f],
-                            init_body_pose[p, f],
-                            root_r,
-                            init_root_R[p, f],
-                            smpl_models_with_shape[p],
-                            pc_joints[p, f],
-                            joint_conf[p, f],
-                            local_pose_wt * person_frame_mask[p, f],
-                            flag,
-                        ),
+                # Choose the appropriate cost function based on SMPL vs SMPL-X
+                if use_smplx:
+                    costs.append(
+                        jaxls.Cost(
+                            local_pose_alignment_cost_smplx,
+                            (
+                                var_scale,
+                                var_lp[p][f],
+                                init_body_pose[p, f],
+                                root_r,
+                                init_root_R[p, f],
+                                smpl_models_with_shape[p],
+                                pc_joints[p, f],
+                                joint_conf[p, f],
+                                local_pose_wt * person_frame_mask[p, f],
+                                flag,
+                            ),
+                        )
                     )
-                )
+                else:
+                    costs.append(
+                        jaxls.Cost(
+                            local_pose_alignment_cost_smpl,
+                            (
+                                var_scale,
+                                var_lp[p][f],
+                                init_body_pose[p, f],
+                                root_r,
+                                init_root_R[p, f],
+                                smpl_models_with_shape[p],
+                                pc_joints[p, f],
+                                joint_conf[p, f],
+                                local_pose_wt * person_frame_mask[p, f],
+                                flag,
+                            ),
+                        )
+                    )
                 costs.append(
                     jaxls.Cost(
                         local_pose_rotation_regularization_cost,
