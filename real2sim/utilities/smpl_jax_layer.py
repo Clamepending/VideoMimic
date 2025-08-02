@@ -21,6 +21,7 @@ import jax
 import jax_dataclasses as jdc
 import jaxlie
 import numpy as onp
+import scipy.sparse
 from einops import einsum
 from jax import Array
 from jax import numpy as jnp
@@ -64,7 +65,12 @@ class SmplModel:
         # assert smpl_params["bs_type"].item() == b"lrotmin"
         valid_keys = ["f", "J_regressor", "kintree_table", "weights", "posedirs", "v_template", "shapedirs"]
         smpl_params["shapedirs"] = onp.array(smpl_params["shapedirs"], dtype=onp.float32)
-        smpl_params["J_regressor"] = onp.array(smpl_params["J_regressor"], dtype=onp.float32)
+        
+        # Handle J_regressor which might be a sparse matrix
+        if scipy.sparse.issparse(smpl_params["J_regressor"]):
+            smpl_params["J_regressor"] = smpl_params["J_regressor"].toarray().astype(onp.float32)
+        else:
+            smpl_params["J_regressor"] = onp.array(smpl_params["J_regressor"], dtype=onp.float32)
         
         smpl_params = {k: _normalize_dtype(v) for k, v in smpl_params.items() if k in valid_keys}
 
