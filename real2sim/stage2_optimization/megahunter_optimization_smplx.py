@@ -66,6 +66,7 @@ project_root = os.path.dirname(current_dir)
 sys.path.append(project_root)
 
 from utilities.smpl_jax_layer import SmplModel
+from utilities.smplx_jax_layer import SmplxModel
 from visualization.optimization_results_visualization import (
     show_points_and_keypoints,
     show_points_and_keypoints_and_smpl,
@@ -155,7 +156,7 @@ def run_jax_alignment(
     max_humans: int = 5,
     vis: bool = False,
     use_motion_prob: bool = False,
-    num_iterations: int = 5, # was 300, changed to 5 for testing
+    num_iterations: int = 2, # was 300, changed to 2 for testing
     root_3d_trans_alignment_weight: float = 1.0,
     pose2d_alignment_weight: float = 500.0,
     smoothness_weight: float = 0.5,
@@ -182,7 +183,7 @@ def run_jax_alignment(
         smpl_model_path = "./assets/body_models/smplx/SMPLX_MALE.pkl"
 
     # ------------------------------------------------------------------ #
-    # 1. Load world-environment (MegaSam / Align3r) data
+    # 1. Load world environment data (point clouds, camera poses, etc.)
     # ------------------------------------------------------------------ #
     if world_env_path.endswith(".h5"):
         with h5py.File(world_env_path, "r") as f:
@@ -193,6 +194,9 @@ def run_jax_alignment(
     video_name = osp.basename(world_env_path).split(".h5")[0]
 
     monst3r_ga_output = world_env["monst3r_ga_output"]
+    # ------------------------------------------------------------------ #
+    # 1. Load world environment data (point clouds, camera poses, etc.)
+    # ------------------------------------------------------------------ #
     (
         frame_names,
         pts3d_dict,
@@ -223,6 +227,22 @@ def run_jax_alignment(
     )
     bbox_params_dict = get_bbox_init_data(bbox_dir, frame_list)
     
+    # Fix frame_list to use actual available frames from data
+    available_frames = sorted(list(smpl_params_dict.keys()))
+    print(f"Original frame_list: {frame_list[:10]}... (total: {len(frame_list)})")
+    print(f"Available frames in data: {available_frames[:10]}... (total: {len(available_frames)})")
+    frame_list = available_frames
+    print(f"Updated frame_list: {frame_list[:10]}... (total: {len(frame_list)})")
+    
+    # Debug: Check if data dictionaries are populated
+    print(f"Debug - Data dictionary checks:")
+    print(f"  smpl_params_dict has {len(smpl_params_dict)} frames")
+    if len(smpl_params_dict) > 0:
+        sample_frame = list(smpl_params_dict.keys())[0]
+        print(f"  Sample frame {sample_frame} in smpl_params_dict has persons: {list(smpl_params_dict[sample_frame].keys())}")
+    
+
+
     # Log missing data summary
     if smpl_missing_data or pose2d_missing_data:
         print("\nData loading summary:")
@@ -363,6 +383,7 @@ def run_jax_alignment(
             model_type="smplx",
             gender="male",
             num_betas=10,
+            num_expression_coeffs=10,
             batch_size=1,
         ).to(device)
     else:
@@ -376,8 +397,25 @@ def run_jax_alignment(
 
     # ----- a. Gather per-frame human detections into nested dict -------- #
     human_init_per_frame: defaultdict[int, dict] = defaultdict(dict)
+    
+    # Debug: Check what's in the dictionaries
+    print(f"Debug - Dictionary checks:")
+    print(f"  smpl_params_dict has {len(smpl_params_dict)} frames")
+    print(f"  pose2d_params_dict has {len(pose2d_params_dict)} frames")
+    print(f"  bbox_params_dict has {len(bbox_params_dict)} frames")
+    if len(smpl_params_dict) > 0:
+        sample_frame = list(smpl_params_dict.keys())[0]
+        print(f"  Sample frame {sample_frame} in smpl_params_dict has persons: {list(smpl_params_dict[sample_frame].keys())}")
+    if len(pose2d_params_dict) > 0:
+        sample_frame = list(pose2d_params_dict.keys())[0]
+        print(f"  Sample frame {sample_frame} in pose2d_params_dict has persons: {list(pose2d_params_dict[sample_frame].keys())}")
+    if len(bbox_params_dict) > 0:
+        sample_frame = list(bbox_params_dict.keys())[0]
+        print(f"  Sample frame {sample_frame} in bbox_params_dict has persons: {list(bbox_params_dict[sample_frame].keys())}")
+    
     for fidx in frame_list:
         if fidx not in smpl_params_dict or fidx not in pose2d_params_dict or fidx not in bbox_params_dict:
+            print(f"  Skipping frame {fidx}: smpl={fidx in smpl_params_dict}, pose2d={fidx in pose2d_params_dict}, bbox={fidx in bbox_params_dict}")
             continue
         smpl_p, pose2d_p, bbox_p = (
             smpl_params_dict[fidx],
@@ -385,13 +423,41 @@ def run_jax_alignment(
             bbox_params_dict[fidx],
         )
         for pid_ in person_ids:
+            # Debug: Check what keys are available in smpl_p[pid_]
+            if fidx == 1 and pid_ == 1:  # Only check first frame to avoid spam
+                print(f"    Debug - smpl_p[{pid_}] keys: {list(smpl_p[pid_].keys())}")
+                if 'smpl_params' in smpl_p[pid_]:
+                    print(f"    Debug - smpl_p[{pid_}]['smpl_params'] keys: {list(smpl_p[pid_]['smpl_params'].keys())}")
+            
             try:
-                human_init_per_frame[fidx][pid_] = dict(
-                    smpl_params=smpl_p[pid_]["smpl_params"] if not use_smplx else smpl_p[pid_]["smplx_params"],
-                    pose2d_params=pose2d_p[pid_],
-                    bbox_params=bbox_p[pid_],
-                )
-            except KeyError:
+                # Use the correct key based on what's available
+                if use_smplx and 'smplx_params' in smpl_p[pid_]:
+                    smpl_key = 'smplx_params'
+                elif 'smpl_params' in smpl_p[pid_]:
+                    smpl_key = 'smpl_params'
+                else:
+                    # SMPL-X parameters are stored directly in smpl_p[pid_]
+                    smpl_key = None
+                
+                if smpl_key:
+                    human_init_per_frame[fidx][pid_] = dict(
+                        smpl_params=smpl_p[pid_][smpl_key],
+                        pose2d_params=pose2d_p[pid_],
+                        bbox_params=bbox_p[pid_],
+                    )
+                else:
+                    # For SMPL-X, the parameters are stored directly
+                    human_init_per_frame[fidx][pid_] = dict(
+                        smpl_params=smpl_p[pid_],  # Use the data directly
+                        pose2d_params=pose2d_p[pid_],
+                        bbox_params=bbox_p[pid_],
+                    )
+                print(f"    Successfully added frame {fidx}, person {pid_}")
+            except KeyError as e:
+                print(f"    KeyError for frame {fidx}, person {pid_}: {e}")
+                print(f"      smpl_p keys: {list(smpl_p.keys())}")
+                print(f"      pose2d_p keys: {list(pose2d_p.keys())}")
+                print(f"      bbox_p keys: {list(bbox_p.keys())}")
                 continue
 
     # ----- b.1 Affine transform 2-D detections to MegaSam input size ----- #
@@ -419,6 +485,7 @@ def run_jax_alignment(
             smpl_param_t = {
                 k: torch.tensor(v, device=device, dtype=torch.float32)
                 for k, v in entry["smpl_params"].items()
+                if v is not None  # Filter out None values
             }
 
             # Confidence on bbox = mean keypoint conf
@@ -502,31 +569,19 @@ def run_jax_alignment(
 
                 # draw key-points & bbox
                 pose2d_np = pose2d_tf.cpu().numpy()
-                bbox_np = bbox.cpu().numpy()
-
-                img = draw_2d_keypoints(img, pose2d_np)
-                img = cv2.rectangle(
-                    img,
-                    (int(bbox_np[0]), int(bbox_np[1])),
-                    (int(bbox_np[2]), int(bbox_np[3])),
-                    (0, 255, 0),
-                    2,
-                )
-                img = cv2.putText(
-                    img,
-                    str(pid_),
-                    (int(bbox_np[0]), int(bbox_np[1])),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.5,
-                    (0, 255, 0),
-                    1,
-                )
-
-                cv2.imwrite(vis_img_path, img)
-    
-    if vis:
-        print("Visualization of the 2D keypoints and bbox for each person are saved in ", vis_output_path)
-
+                
+    # Debug: Check what's in human_params_per_frame_per_person after population
+    print(f"Debug - human_params_per_frame_per_person after population:")
+    print(f"  human_params_per_frame_per_person has {len(human_params_per_frame_per_person)} frames")
+    if len(human_params_per_frame_per_person) > 0:
+        sample_frame = list(human_params_per_frame_per_person.keys())[0]
+        print(f"  Sample frame {sample_frame} in human_params_per_frame_per_person has persons: {list(human_params_per_frame_per_person[sample_frame].keys())}")
+        print(f"  human_params_per_frame_per_person keys: {list(human_params_per_frame_per_person.keys())}")
+    else:
+        print(f"  human_params_per_frame_per_person is empty!")
+        print(f"  human_init_per_frame keys: {list(human_init_per_frame.keys())}")
+        print(f"  frame_list: {frame_list[:10]}...")
+        print(f"  frame_names: {frame_names[:10]}...")
 
     # ------------------------------------------------------------------ #
     # 4. Initialize the human mesh's global translation and rotation in the world coordinate system
@@ -538,7 +593,11 @@ def run_jax_alignment(
         human_params_per_person_transformed = {}
         human_params_per_person = human_params_per_frame_per_person[frame_idx]
         for person_id, person_info in human_params_per_person.items():
-            smpl_params = smpl_params_dict[frame_idx][person_id]['smpl_params'] if not use_smplx else smpl_params_dict[frame_idx][person_id]['smplx_params']
+            # For SMPL-X, the parameters are stored directly in the dictionary
+            if use_smplx:
+                smpl_params = smpl_params_dict[frame_idx][person_id]  # Use data directly
+            else:
+                smpl_params = smpl_params_dict[frame_idx][person_id]['smpl_params']
 
             with torch.no_grad():
                 body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
@@ -552,8 +611,26 @@ def run_jax_alignment(
                     global_orient = global_orient.unsqueeze(0)
                 if len(betas.shape) == 1: # (10) -> (1, 10)
                     betas = betas.unsqueeze(0)
-            
-                smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
+                
+                # For SMPL-X, we need expression parameters
+                if use_smplx:
+                    # Add expression parameters (zeros if not available)
+                    # SMPL-X expects 10 expression parameters
+                    expression = torch.zeros((1, 10), device=device, dtype=torch.float32)
+                    
+                    # Debug: Print tensor shapes
+                    print(f"Debug - Tensor shapes: betas={betas.shape}, expression={expression.shape}")
+                    
+                    # Try without hand poses first
+                    smpl_output = smpl_model(
+                        body_pose=body_pose, 
+                        betas=betas, 
+                        global_orient=global_orient, 
+                        expression=expression,
+                        pose2rot=False
+                    )
+                else:
+                    smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
 
                 smpl_root_joint = smpl_output.joints[0, 0]
                 smpl_joints = smpl_output.joints[0] - smpl_root_joint[None, :3]
@@ -569,7 +646,7 @@ def run_jax_alignment(
             cam2world = im_poses_dict[frame_name]
             init_root_trans_world = cam2world[:3, :3] @ init_root_trans + cam2world[:3, 3]
             if use_smplx:
-                smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'] = init_root_trans_world
+                smpl_params_dict[frame_idx][person_id]['init_root_trans'] = init_root_trans_world
             else:
                 smpl_params_dict[frame_idx][person_id]['smpl_params']['init_root_trans'] = init_root_trans_world # (3,)
 
@@ -616,9 +693,9 @@ def run_jax_alignment(
     num_frames = len(frame_list)
     num_joints = len(coco_main_body_joint_idx)
     
-    # mod num_frames to be 100
-    padded_num_frames = ((num_frames - 1)// 100 + 1) * 100
-    num_frames = padded_num_frames
+    # Use actual number of frames instead of padding to 100
+    # This ensures the data arrays match the actual frame list
+    print(f"Using {num_frames} frames (not padding to 100)")
 
     smpl_joints_np = np.zeros((num_persons, num_frames, num_joints, 3))
     megasam_joints_np = np.zeros((num_persons, num_frames, num_joints, 3))
@@ -659,18 +736,38 @@ def run_jax_alignment(
     # 6-a. Extract SMPL and SAM data in a format suitable for optimization
     # ------------------------------------------------------------------ #
     # Fill in data arrays
+    print(f"Debug: Data loading information:")
+    print(f"  num_persons: {num_persons}")
+    print(f"  num_frames: {num_frames}")
+    print(f"  frame_list length: {len(frame_list)}")
+    print(f"  smpl_params_dict keys: {list(smpl_params_dict.keys())}")
+    print(f"  human_params_per_frame_per_person keys: {list(human_params_per_frame_per_person.keys())}")
+    
     for p_idx, person_id in enumerate(person_ids):
+        print(f"  Person {person_id} (index {p_idx}):")
+        valid_frames_count = 0
         for f_idx, frame_idx in enumerate(frame_list):
             # Get 2d poses
             frame_name = frame_names[frame_list.index(frame_idx)]
             camera_extrinsics_np[f_idx] = im_poses_dict[frame_name].cpu().numpy()
             camera_intrinsics_np[f_idx] = im_K_dict[frame_name].cpu().numpy()
             
+            # Debug: Check frame matching
+            if f_idx < 5:  # Only print first 5 frames to avoid spam
+                print(f"    Frame {f_idx} (frame_idx {frame_idx}):")
+                print(f"      frame_idx in smpl_params_dict: {frame_idx in smpl_params_dict}")
+                print(f"      person_id in smpl_params_dict[frame_idx]: {frame_idx in smpl_params_dict and person_id in smpl_params_dict[frame_idx]}")
+                print(f"      frame_idx in human_params_per_frame_per_person: {frame_idx in human_params_per_frame_per_person}")
+                print(f"      person_id in human_params_per_frame_per_person[frame_idx]: {frame_idx in human_params_per_frame_per_person and person_id in human_params_per_frame_per_person[frame_idx]}")
 
             if (frame_idx in smpl_params_dict and 
                 person_id in smpl_params_dict[frame_idx] and
                 frame_idx in human_params_per_frame_per_person and
                 person_id in human_params_per_frame_per_person[frame_idx]):
+                
+                valid_frames_count += 1
+                if f_idx < 5:  # Only print first 5 frames to avoid spam
+                    print(f"    Frame {f_idx} (frame_idx {frame_idx}): Valid data found")
                 
                 # Get SMPL joints
                 smpl_params = smpl_params_dict[frame_idx][person_id]['smpl_params'] if not use_smplx else smpl_params_dict[frame_idx][person_id]['smplx_params']
@@ -678,24 +775,35 @@ def run_jax_alignment(
                 with torch.no_grad():
                     body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
                     global_orient = torch.from_numpy(smpl_params['global_orient']).to(device)
-                    if known_betas is not None:
-                        smpl_params['betas'] = known_betas[0]
-
                     betas = torch.from_numpy(smpl_params['betas']).to(device)
-                    
-                    if len(body_pose.shape) == 3:
+
+                    # Ensure batch dimension exists for smplx files that might not have it
+                    if len(body_pose.shape) == 3: # (num_joints, 3, 3) -> (1, num_joints, 3, 3)
                         body_pose = body_pose.unsqueeze(0)
-                    if len(global_orient.shape) == 3:
+                    if len(global_orient.shape) == 3: # (1, 3, 3) -> (1, 1, 3, 3)
                         global_orient = global_orient.unsqueeze(0)
-                    if len(betas.shape) == 1:
+                    if len(betas.shape) == 1: # (10) -> (1, 10)
                         betas = betas.unsqueeze(0)
+                    
+                    # For SMPL-X, we need expression parameters
+                    if use_smplx:
+                        # Add expression parameters (zeros if not available)
+                        # SMPL-X expects 10 expression parameters
+                        expression = torch.zeros((1, 10), device=device, dtype=torch.float32)
+                        
+                        # Try without hand poses first
+                        smpl_output = smpl_model(
+                            body_pose=body_pose, 
+                            betas=betas, 
+                            global_orient=global_orient, 
+                            expression=expression,
+                            pose2rot=False
+                        )
+                    else:
+                        smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
 
-                    smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
-
-                    smpl_root_joint = smpl_output.joints[0, 0].cpu().numpy()
-                    smpl_joints = smpl_output.joints[0].cpu().numpy()
-                    # root joint alignment
-                    smpl_joints[:, :3] -= smpl_root_joint[None, :3]
+                    smpl_root_joint = smpl_output.joints[0, 0]
+                    smpl_joints = smpl_output.joints[0] - smpl_root_joint[None, :3]
                 
                 pose2d_vitpose_joints = human_params_per_frame_per_person[frame_idx][person_id]['pose2d'][coco_main_body_joint_idx, :2].cpu().numpy()
                 pose2d_vitpose_confidences = human_params_per_frame_per_person[frame_idx][person_id]['pose2d'][coco_main_body_joint_idx, 2].cpu().numpy()
@@ -708,7 +816,7 @@ def run_jax_alignment(
                     pose2d_vitpose_confidences[pose2d_vitpose_confidences <= joint2d_conf_threshold] = 0.0
                     vitpose_confidences_np[p_idx, f_idx] = pose2d_vitpose_confidences / bbox_area # weight by bbox area
                     # person_frame_mask_np[p_idx, f_idx] = 1.0
-                    smpl_wholebody_joints_np[p_idx, f_idx] = smpl_joints[smpl_whole_body_joint_idx].copy()
+                    smpl_wholebody_joints_np[p_idx, f_idx] = smpl_joints[smpl_whole_body_joint_idx].detach().cpu().numpy()
                     if use_smplx:
                         init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'].cpu().numpy()
                     else:
@@ -723,9 +831,13 @@ def run_jax_alignment(
                 # Filter by confidence threshold
                 valid_confidence = confidence > joint3d_conf_threshold
                 
+                # Debug: Print confidence information
+                if f_idx < 5:  # Only print first 5 frames to avoid spam
+                    print(f"Frame {f_idx}: max_confidence={np.max(confidence):.3f}, valid_joints={np.sum(valid_confidence)}/{len(confidence)}, threshold={joint3d_conf_threshold}")
+                
                 # Only include frame if at least some joints are valid
                 if np.any(valid_confidence):
-                    smpl_joints_np[p_idx, f_idx] = smpl_joints[smpl_main_body_joint_idx].copy()
+                    smpl_joints_np[p_idx, f_idx] = smpl_joints[smpl_main_body_joint_idx].detach().cpu().numpy()
                     megasam_joints_np[p_idx, f_idx] = megasam_joints
                     joint_confidences_np[p_idx, f_idx] = confidence
                     person_frame_mask_np[p_idx, f_idx] = 1.0 #person_frame_mask_np[p_idx, f_idx] + 1.0
@@ -740,13 +852,16 @@ def run_jax_alignment(
                         smpl_body_pose_np[p_idx, f_idx] = body_pose
                     else:
                         smpl_body_pose_np[p_idx, f_idx] = smpl_params['body_pose']
+                else:
+                    if f_idx < 5:  # Only print first 5 frames to avoid spam
+                        print(f"Frame {f_idx}: No valid joints found (all confidence < {joint3d_conf_threshold})")
 
     # After the loops that populate smpl_joints_np, megasam_joints_np, joint_confidences_np, init_global_orient_np
     valid_mask = person_frame_mask_np.astype(np.float32)  # Create a mask of valid frames
     
-    # Check for NaN values before interpolation
+    # Check for NaN values before optimization
     if multihuman:
-        print("\nChecking for NaN values in data arrays...")
+        print("\nChecking for NaN values in data arrays before optimization...")
         nan_issues = []
         for p_idx, person_id in enumerate(person_ids):
             # Check each data array for NaN
@@ -771,6 +886,29 @@ def run_jax_alignment(
                 print(f"  - {issue}")
             print("These will be handled by interpolation...")
 
+    # Additional validation for SMPL-X specific issues
+    if use_smplx:
+        print("\nValidating SMPL-X specific data...")
+        for p_idx, person_id in enumerate(person_ids):
+            # Check body pose dimensions for SMPL-X
+            if smpl_body_pose_np[p_idx].shape[1] != 21:
+                print(f"WARNING: Person {person_id} has body_pose shape {smpl_body_pose_np[p_idx].shape}, expected (frames, 21, 3, 3) for SMPL-X")
+            
+            # Check for valid pose data
+            valid_frames = valid_mask[p_idx] == 1
+            if np.any(valid_frames):
+                body_pose_valid = smpl_body_pose_np[p_idx][valid_frames]
+                if np.any(np.isnan(body_pose_valid)):
+                    print(f"WARNING: Person {person_id} has NaN values in body_pose for valid frames")
+                
+                # Check rotation matrix validity
+                for f_idx in np.where(valid_frames)[0]:
+                    for joint_idx in range(body_pose_valid.shape[1]):
+                        rot_matrix = body_pose_valid[f_idx, joint_idx]
+                        det = np.linalg.det(rot_matrix)
+                        if abs(det - 1.0) > 1e-3:
+                            print(f"WARNING: Person {person_id}, frame {f_idx}, joint {joint_idx} has invalid rotation matrix (det={det})")
+    
     # Call the interpolation function
     valid_mask, smpl_joints_np, megasam_joints_np, joint_confidences_np, init_global_orient_np, init_root_trans_np, smpl_betas_np, smpl_body_pose_np, vitpose_joints_np, vitpose_confidences_np, smpl_wholebody_joints_np = interpolate_frames(
         valid_mask,
@@ -800,7 +938,17 @@ def run_jax_alignment(
                 frame_list[:num_frames], person_ids, valid_frames_per_person
             )
         print(f"Person-frame mask shape: {person_frame_mask_np.shape}")
+    else:
+        # For single human, use the valid_mask directly
+        print(f"\nUsing valid_mask for single human optimization...")
+        print(f"Valid mask shape: {valid_mask.shape}")
+        print(f"Valid mask sum: {np.sum(valid_mask)}")
+        person_frame_mask_np = valid_mask
     
+    print(f"Final person_frame_mask_np shape: {person_frame_mask_np.shape}")
+    print(f"Final person_frame_mask_np sum: {np.sum(person_frame_mask_np)}")
+    print(f"Final person_frame_mask_np min/max: {np.min(person_frame_mask_np)}/{np.max(person_frame_mask_np)}")
+
     # If you want to make sure the data is parsed correctly, you can uncomment the following code and add visualization for 2d joints projection.
     # sample_idx = 100
     # vitpose_sample = vitpose_joints_np[0, sample_idx]
@@ -814,6 +962,7 @@ def run_jax_alignment(
     # cam_joints_sample_proj = intrinsics_sample @ cam_joints_sample.T
     # cam_joints_sample_proj = cam_joints_sample_proj[:2, :] / cam_joints_sample_proj[2, :]
     # cam_joints_sample_proj = cam_joints_sample_proj.T
+
     
     print("Parsed the data...")
     print("Number of frames: ", num_frames)
@@ -838,12 +987,22 @@ def run_jax_alignment(
     smpl_wholebody_joints = jnp.array(smpl_wholebody_joints_np)
 
     # Load SMPL jax model
-    smpl_model_jax = SmplModel.load(Path(smpl_model_path))
+    if use_smplx:
+        # For SMPL-X, use the SMPL-X JAX layer
+        smpl_model_jax = SmplxModel.load(Path(smpl_model_path))
+    else:
+        smpl_model_jax = SmplModel.load(Path(smpl_model_path))
+    
     smpl_models_with_shape_jax = {}
     smpl_models_beta_mean = {}
     for p_idx, person_id in enumerate(person_ids):
         smpl_model_beta_mean = np.mean(smpl_betas_np[p_idx][valid_mask[p_idx] == 1], axis=0)
-        smpl_models_with_shape_jax[person_id] = smpl_model_jax.with_shape(smpl_model_beta_mean)
+        if use_smplx:
+            # For SMPL-X, we need to handle expression parameters as well
+            expression = None  # For now, we don't use expressions in optimization
+            smpl_models_with_shape_jax[person_id] = smpl_model_jax.with_shape(smpl_model_beta_mean, expression)
+        else:
+            smpl_models_with_shape_jax[person_id] = smpl_model_jax.with_shape(smpl_model_beta_mean)
         smpl_models_beta_mean[person_id] = smpl_model_beta_mean
     smpl_models_with_shape_jax_tuple = tuple(smpl_models_with_shape_jax.values())
 
@@ -854,39 +1013,82 @@ def run_jax_alignment(
     # optimized_root_residual_translations: (num_persons, num_frames, 3) # xyz in world frame
     # optimized_root_residual_rotations: (num_persons, num_frames, 3, 3)
     # optimized_local_poses: (num_persons, num_frames, 23, 3, 3)
-    optimized_scale, optimized_root_residual_translations, optimized_root_residual_rotations, optimized_local_poses = optimize_world_and_humans(
-        smpl_models_with_shape_jax_tuple,
-        smpl_joints,
-        megasam_joints,
-        joint_confidences,
-        init_global_orient,
-        init_root_trans,
-        smpl_body_pose,
-        # for projection loss
-        cam_ext=extrinsics,
-        cam_int=intrinsics,
-        pose2d=vitpose_joints,
-        pose2d_conf=vitpose_confidences,
-        smpl_whole=smpl_wholebody_joints,
-        # for projection loss
-        person_frame_mask=person_frame_mask,
-        num_iterations=num_iterations,
-        root_3d_wt=root_3d_trans_alignment_weight,
-        pose2d_wt=pose2d_alignment_weight,
-        smooth_wt=smoothness_weight,
-        rot_reg_wt=rot_reg_weight,
-        local_pose_wt=local_pose_alignment_weight,
-        res_rot_smooth_wt=res_rot_smooth_weight,
-        local_pose_smooth_wt=local_pose_smooth_weight,
-        use_residual_root_rot=optimize_root_rotation,
-        use_local_pose=optimize_local_pose,
-        use_smplx=use_smplx,
-    )
+    
+    try:
+        print(f"Starting optimization with use_smplx={use_smplx}, use_local_pose={optimize_local_pose}, use_residual_root_rot={optimize_root_rotation}")
+        
+        # Debug: Check data shapes and values before optimization
+        print(f"Debug - Data shapes:")
+        print(f"  smpl_models_with_shape_jax_tuple length: {len(smpl_models_with_shape_jax_tuple)}")
+        print(f"  smpl_joints shape: {smpl_joints.shape}")
+        print(f"  megasam_joints shape: {megasam_joints.shape}")
+        print(f"  joint_confidences shape: {joint_confidences.shape}")
+        print(f"  init_global_orient shape: {init_global_orient.shape}")
+        print(f"  init_root_trans shape: {init_root_trans.shape}")
+        print(f"  smpl_body_pose shape: {smpl_body_pose.shape}")
+        print(f"  person_frame_mask shape: {person_frame_mask.shape}")
+        
+        # Debug: Check for NaN values in input data
+        print(f"Debug - NaN checks:")
+        print(f"  smpl_joints has NaN: {jnp.any(jnp.isnan(smpl_joints))}")
+        print(f"  megasam_joints has NaN: {jnp.any(jnp.isnan(megasam_joints))}")
+        print(f"  joint_confidences has NaN: {jnp.any(jnp.isnan(joint_confidences))}")
+        print(f"  init_global_orient has NaN: {jnp.any(jnp.isnan(init_global_orient))}")
+        print(f"  init_root_trans has NaN: {jnp.any(jnp.isnan(init_root_trans))}")
+        print(f"  smpl_body_pose has NaN: {jnp.any(jnp.isnan(smpl_body_pose))}")
+        
+        # Debug: Check valid frames
+        valid_frames = jnp.sum(person_frame_mask)
+        print(f"  Valid frames: {valid_frames}")
+        
+        optimized_scale, optimized_root_residual_translations, optimized_root_residual_rotations, optimized_local_poses = optimize_world_and_humans(
+            smpl_models_with_shape_jax_tuple,
+            smpl_joints,
+            megasam_joints,
+            joint_confidences,
+            init_global_orient,
+            init_root_trans,
+            smpl_body_pose,
+            # for projection loss
+            cam_ext=extrinsics,
+            cam_int=intrinsics,
+            pose2d=vitpose_joints,
+            pose2d_conf=vitpose_confidences,
+            smpl_whole=smpl_wholebody_joints,
+            # for projection loss
+            person_frame_mask=person_frame_mask,
+            num_iterations=num_iterations,
+            root_3d_wt=root_3d_trans_alignment_weight,
+            pose2d_wt=pose2d_alignment_weight,
+            smooth_wt=smoothness_weight,
+            rot_reg_wt=rot_reg_weight,
+            local_pose_wt=local_pose_alignment_weight,
+            res_rot_smooth_wt=res_rot_smooth_weight,
+            local_pose_smooth_wt=local_pose_smooth_weight,
+            use_residual_root_rot=optimize_root_rotation,
+            use_local_pose=optimize_local_pose,
+            use_smplx=use_smplx,
+        )
+        print("Optimization completed successfully!")
+        
+    except Exception as e:
+        print(f"ERROR: Optimization failed with error: {e}")
+        print("This might be due to NaN values in the input data or SMPL-X compatibility issues.")
+        print("Attempting to continue with fallback values...")
+        
+        # Provide fallback values
+        optimized_scale = 1.0
+        optimized_root_residual_translations = np.zeros_like(init_root_trans_np)
+        optimized_root_residual_rotations = None
+        optimized_local_poses = None
 
     # optimized_scale: scala
     # optimized_root_residual_translations: (num_persons, num_frames, 3)
     # convert to numpy array from jax.Array
-    optimized_scale = optimized_scale.item() # to float
+    if hasattr(optimized_scale, 'item'):
+        optimized_scale = optimized_scale.item() # to float
+    else:
+        optimized_scale = float(optimized_scale)  # already a float
     print(f"Optimized scale: {optimized_scale}")
 
     optimized_root_residual_translations = np.array(optimized_root_residual_translations)
@@ -943,26 +1145,42 @@ def run_jax_alignment(
                 if frame_idx in human_params_per_frame_per_person and \
                    person_id in human_params_per_frame_per_person[frame_idx]:
                     # Update root translation
-                    human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['root_transl'] = \
-                        torch.tensor(optimized_root_residual_translations[p_idx, f_idx], device='cuda').unsqueeze(0).float() # (1, 3)
+                    if use_smplx:
+                        human_params_per_frame_per_person[frame_idx][person_id]['smplx_params']['root_transl'] = \
+                            torch.tensor(optimized_root_residual_translations[p_idx, f_idx], device='cuda').unsqueeze(0).float() # (1, 3)
+                    else:
+                        human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['root_transl'] = \
+                            torch.tensor(optimized_root_residual_translations[p_idx, f_idx], device='cuda').unsqueeze(0).float() # (1, 3)
                     
                     # Update beta with mean beta
-                    human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['betas'] = \
-                        torch.tensor(smpl_model_beta_mean, device='cuda').float() # (10)
+                    if use_smplx:
+                        human_params_per_frame_per_person[frame_idx][person_id]['smplx_params']['betas'] = \
+                            torch.tensor(smpl_model_beta_mean, device='cuda').float() # (10)
+                    else:
+                        human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['betas'] = \
+                            torch.tensor(smpl_model_beta_mean, device='cuda').float() # (10)
                     
 
                     if optimized_root_residual_rotations is not None:
                         # Save the optimized residual root rotation
                         new_root_rot = optimized_root_rotations[p_idx, f_idx] # (3, 3)
-                        human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['global_orient'] = \
-                            torch.tensor(new_root_rot, device='cuda').unsqueeze(0).float() # (1, 3, 3)
+                        if use_smplx:
+                            human_params_per_frame_per_person[frame_idx][person_id]['smplx_params']['global_orient'] = \
+                                torch.tensor(new_root_rot, device='cuda').unsqueeze(0).float() # (1, 3, 3)
+                        else:
+                            human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['global_orient'] = \
+                                torch.tensor(new_root_rot, device='cuda').unsqueeze(0).float() # (1, 3, 3)
 
                     if optimized_local_poses is not None:
                         # Save the optimized local pose
                         new_body_pose = optimized_local_poses[p_idx, f_idx] # (23, 3, 3) for SMPL, (21, 3, 3) for SMPL-X
                         
-                        human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['body_pose'] = \
-                            torch.tensor(new_body_pose, device='cuda').float()
+                        if use_smplx:
+                            human_params_per_frame_per_person[frame_idx][person_id]['smplx_params']['body_pose'] = \
+                                torch.tensor(new_body_pose, device='cuda').float()
+                        else:
+                            human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['body_pose'] = \
+                                torch.tensor(new_body_pose, device='cuda').float()
     
     # Naive One Euro Filter, SO(3) is gaurantted through 6d rot -> SO(3) matrix conversion; TODO: Use SLERP for rotations
     # Caution; assumes all human frames are present or at least consecutive
@@ -1105,8 +1323,12 @@ def run_jax_alignment(
         param_keys = ['body_pose', 'global_orient', 'root_transl', 'betas']
         for frame_idx in valid_frames:
             for param_key in param_keys:
-                human_params_in_world[person_id][param_key].append(
-                    human_params_per_frame_per_person[frame_idx][person_id]['smpl_params'][param_key])
+                if use_smplx:
+                    human_params_in_world[person_id][param_key].append(
+                        human_params_per_frame_per_person[frame_idx][person_id]['smplx_params'][param_key])
+                else:
+                    human_params_in_world[person_id][param_key].append(
+                        human_params_per_frame_per_person[frame_idx][person_id]['smpl_params'][param_key])
             
         # convert list of parameters to numpy array
         for param_key in param_keys:

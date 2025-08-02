@@ -33,6 +33,8 @@ from functools import partial
 # Project
 # -------------------------------------------------------------------------- #
 from utilities.smpl_jax_layer import SmplShaped
+from utilities.smplx_jax_layer import SmplxShaped
+from typing import Union
 from stage2_optimization.megahunter_utils import (           # local package import
     smpl_main_body_joint_idx,
     coco_main_body_joint_names,
@@ -76,6 +78,16 @@ class LocalPoseVar(
     tangent_dim=23 * 3,
 ):
     """Residual per-joint orientation for the 23 SMPL joints."""
+    pass
+
+
+class LocalPoseVarSMPLX(
+    jaxls.Var[jnp.ndarray],
+    default_factory=lambda: jnp.array([[1.0, 0.0, 0.0, 0.0]] * 21),
+    retract_fn=lambda val, delta: (jaxlie.SO3(val) @ jaxlie.SO3.exp(delta.reshape(21, 3))).wxyz,
+    tangent_dim=21 * 3,
+):
+    """Residual per-joint orientation for the 21 SMPL-X joints."""
     pass
 
 
@@ -222,11 +234,11 @@ def local_pose_alignment_cost_smpl(
 def local_pose_alignment_cost_smplx(
     vals: jaxls.VarValues,
     var_scale: ScaleVar,
-    var_local_pose: LocalPoseVar,
+    var_local_pose: LocalPoseVarSMPLX,
     init_body_pose: jnp.ndarray,
     var_root_r: RootRotationVar | None,
     init_root_R: jnp.ndarray,
-    shaped_body: SmplShaped,
+    shaped_body: SmplxShaped,
     pc_joints: jnp.ndarray,
     joint_conf: jnp.ndarray,
     wt: float = 1.0,
@@ -246,26 +258,18 @@ def local_pose_alignment_cost_smplx(
     else:
         R_root = jaxlie.SO3.from_matrix(init_root_R)
 
-    # SMPL-X case - handle shape mismatch between SMPL-X (21 joints) and SMPL (23/25 joints)
-    n_joints = init_body_pose.shape[0]
-    n_pose = vals[var_local_pose].shape[0]
-    n_pad = n_joints - n_pose
-    identity_rot = jaxlie.SO3.identity().wxyz
-    if n_pad > 0:
-        padding = jnp.tile(identity_rot[None, :], (n_pad, 1))
-        padded_pose = jnp.concatenate([vals[var_local_pose], padding], axis=0)
-    elif n_pad < 0:
-        padded_pose = vals[var_local_pose][:n_joints]
-    else:
-        padded_pose = vals[var_local_pose]
-    # Convert to SO3 and apply to the full SMPL pose
-    local_quats = jaxlie.SO3(padded_pose) @ jaxlie.SO3.from_matrix(init_body_pose)
+    # SMPL-X case - we have 21 joints and 21 pose parameters
+    # Convert to SO3 and apply to the SMPL-X pose, then get the quaternion array
+    local_quats_so3 = jaxlie.SO3(vals[var_local_pose]) @ jaxlie.SO3.from_matrix(init_body_pose)
+    local_quats_array = local_quats_so3.wxyz  # Get the quaternion array from SO3 object
 
     shaped_with_pose = shaped_body.with_pose(
         T_world_root=jaxlie.SE3.from_rotation(R_root).wxyz_xyz,
-        local_quats=local_quats,
+        local_quats=local_quats_array,
     )
 
+    # Use proper joint indexing for SMPL-X
+    # SMPL-X joint indices are different from SMPL, so we need to map them correctly
     new_idx = [i - 1 for i in smpl_main_body_joint_idx]  # model has no pelvis joint
     smpl_joints_world = shaped_with_pose.Ts_world_joint[new_idx, -3:]
 
@@ -314,7 +318,7 @@ def root_translation_regularization_cost(
 # -------------------------------------------------------------------------- #
 @partial(jax.jit, static_argnames=["num_iterations", "use_residual_root_rot", "use_local_pose", "use_smplx"])
 def optimize_world_and_humans(
-    smpl_models_with_shape: Tuple[SmplShaped],
+    smpl_models_with_shape: Tuple[Union[SmplShaped, SmplxShaped]],
     smpl_joints: jax.Array,
     pc_joints: jax.Array,
     joint_conf: jax.Array,
@@ -344,7 +348,12 @@ def optimize_world_and_humans(
     var_scale = ScaleVar(0)  # global scale
     var_rt = [[RootTranslationVar(p * num_f + f) for f in range(num_f)] for p in range(num_p)]
     var_rr = [[RootRotationVar(p * num_f + f) for f in range(num_f)] for p in range(num_p)]
-    var_lp = [[LocalPoseVar(p * num_f + f) for f in range(num_f)] for p in range(num_p)]
+    
+    # Use different LocalPoseVar based on SMPL vs SMPL-X
+    if use_smplx:
+        var_lp = [[LocalPoseVarSMPLX(p * num_f + f) for f in range(num_f)] for p in range(num_p)]
+    else:
+        var_lp = [[LocalPoseVar(p * num_f + f) for f in range(num_f)] for p in range(num_p)]
 
     costs = []
     for p in range(num_p):
