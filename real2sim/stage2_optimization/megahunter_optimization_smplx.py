@@ -17,7 +17,7 @@ Example call (exactly the same as before):
         --world-env-path ./demo_data/input_megasam/megasam_reconstruction_results_release_test_01_cam01_frame_10_90_subsample_3.h5 \
         --bbox-dir         ./demo_data/input_masks/release_test_01/cam01/json_data \
         --pose2d-dir       ./demo_data/input_2d_poses/release_test_01/cam01 \
-        --smpl-dir         ./demo_data/input_3d_meshes/release_test_01/cam01 \
+        --smplx-dir        ./demo_data/input_smplx/release_test_01/cam01 \
         --out-dir          ./demo_data/output_hunter_human_and_points
 """
 
@@ -144,10 +144,8 @@ def run_jax_alignment(
     world_env_path: str,
     bbox_dir: str,
     pose2d_dir: str,
-    smpl_dir: str,
+    smplx_dir: str,
     out_dir: str,
-    use_smplx: bool = False,
-    smplx_dir: str = "",
     # flags
     get_one_motion: bool = True,
     use_g1_shape: bool = False,
@@ -170,7 +168,7 @@ def run_jax_alignment(
     optimize_local_pose: bool = True,
     post_temporal_smoothing: bool = False,
     frame_missing_thr: int = 3,
-    smpl_model_path: str = "./assets/body_models/smpl/SMPL_MALE.pkl",
+    smpl_model_path: str = "./assets/body_models/smplx/SMPLX_MALE.pkl",
     device: str = "cuda"
 ):
     """
@@ -178,8 +176,6 @@ def run_jax_alignment(
     """
     # Create output directory
     Path(out_dir).mkdir(parents=True, exist_ok=True)
-    if use_smplx:
-        smpl_model_path = "./assets/body_models/smplx/SMPLX_MALE.pkl"
 
     # ------------------------------------------------------------------ #
     # 1. Load world-environment (MegaSam / Align3r) data
@@ -204,19 +200,13 @@ def run_jax_alignment(
     frame_list = [int(fn.split("_")[-1]) for fn in frame_names]
 
     # ------------------------------------------------------------------ #
-    # 2. Load human-related detections (SMPL, 2-D pose, masks …)
+    # 2. Load human-related detections (SMPL-X, 2-D pose, masks …)
     # ------------------------------------------------------------------ #
     # Use robust data loading functions for multi-human support
-    if use_smplx:
-        smpl_params_dict, smpl_missing_data = get_smplx_init_data_robust(
-            smplx_dir, frame_list, expected_person_ids=None,
-            fill_missing=True, verbose=True
-        )
-    else:
-        smpl_params_dict, smpl_missing_data = get_smpl_init_data_robust(
-            smpl_dir, frame_list, expected_person_ids=None, 
-            fill_missing=True, verbose=True
-        )
+    smpl_params_dict, smpl_missing_data = get_smplx_init_data_robust(
+        smplx_dir, frame_list, expected_person_ids=None,
+        fill_missing=True, verbose=True
+    )
     pose2d_params_dict, pose2d_missing_data = get_pose2d_init_data_robust(
         pose2d_dir, frame_list, expected_person_ids=None,
         min_confidence=joint2d_conf_threshold, verbose=True
@@ -348,7 +338,7 @@ def run_jax_alignment(
     # import pdb; pdb.set_trace()
     # ------------------------------------------------------------------ #
     # 3. Pre-process & sample initial human 3-D points from ViTPose
-    # In this file, we use two implementations of SMPL model:
+    # In this file, we use two implementations of SMPL-X model:
     # 1. PyTorch implementation created with smplx api (https://github.com/hongsukchoi/smplx)
     # 2. Jax implementation (smpl_model_jax) implemented in utilities.smpl_jax_layer.py
     # The Jax implementation is used for the optimization.
@@ -357,22 +347,13 @@ def run_jax_alignment(
     # The PyTorch implementation is more flexible and easier to use for Pytorch users.
     # The Jax implementation is more robust and reliable.
     # ------------------------------------------------------------------ #
-    if use_smplx:
-        smpl_model = smplx.create(
-            model_path="./assets/body_models",
-            model_type="smplx",
-            gender="male",
-            num_betas=10,
-            batch_size=1,
-        ).to(device)
-    else:
-        smpl_model = smplx.create(
-            model_path="./assets/body_models",
-            model_type="smpl",
-            gender="male",
-            num_betas=10,
-            batch_size=1,
-        ).to(device)
+    smpl_model = smplx.create(
+        model_path="./assets/body_models",
+        model_type="smplx",
+        gender="male",
+        num_betas=10,
+        batch_size=1,
+    ).to(device)
 
     # ----- a. Gather per-frame human detections into nested dict -------- #
     human_init_per_frame: defaultdict[int, dict] = defaultdict(dict)
@@ -387,7 +368,7 @@ def run_jax_alignment(
         for pid_ in person_ids:
             try:
                 human_init_per_frame[fidx][pid_] = dict(
-                    smpl_params=smpl_p[pid_]["smpl_params"] if not use_smplx else smpl_p[pid_]["smplx_params"],
+                    smpl_params=smpl_p[pid_]["smplx_params"],
                     pose2d_params=pose2d_p[pid_],
                     bbox_params=bbox_p[pid_],
                 )
@@ -538,7 +519,7 @@ def run_jax_alignment(
         human_params_per_person_transformed = {}
         human_params_per_person = human_params_per_frame_per_person[frame_idx]
         for person_id, person_info in human_params_per_person.items():
-            smpl_params = smpl_params_dict[frame_idx][person_id]['smpl_params'] if not use_smplx else smpl_params_dict[frame_idx][person_id]['smplx_params']
+            smpl_params = smpl_params_dict[frame_idx][person_id]['smplx_params']
 
             with torch.no_grad():
                 body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
@@ -627,10 +608,7 @@ def run_jax_alignment(
     init_global_orient_np = np.zeros((num_persons, num_frames, 3, 3))
     init_root_trans_np = np.zeros((num_persons, num_frames, 3))
     smpl_betas_np = np.zeros((num_persons, num_frames, 10))
-    if use_smplx:
-        smpl_body_pose_np = np.zeros((num_persons, num_frames, 21, 3, 3))
-    else:
-        smpl_body_pose_np = np.zeros((num_persons, num_frames, 23, 3, 3))
+    smpl_body_pose_np = np.zeros((num_persons, num_frames, 21, 3, 3))
 
     # for projection loss
     camera_extrinsics_np = np.eye(4)[None, :, :].repeat(num_frames, axis=0) #np.zeros((num_frames, 4, 4))
@@ -645,7 +623,7 @@ def run_jax_alignment(
         known_betas_path = osp.join(osp.dirname(__file__), '../assets/robot_asset/g1', 'known_betas.json')
         print("Loading G1 shape from ", known_betas_path)
     else:
-        known_betas_path = osp.join(smpl_dir, 'known_betas.json')
+        known_betas_path = osp.join(smplx_dir, 'known_betas.json')
         print("Loading shape from ", known_betas_path)
     if osp.exists(known_betas_path):
         with open(known_betas_path, 'r') as f:
@@ -672,8 +650,8 @@ def run_jax_alignment(
                 frame_idx in human_params_per_frame_per_person and
                 person_id in human_params_per_frame_per_person[frame_idx]):
                 
-                # Get SMPL joints
-                smpl_params = smpl_params_dict[frame_idx][person_id]['smpl_params'] if not use_smplx else smpl_params_dict[frame_idx][person_id]['smplx_params']
+                # Get SMPL-X joints
+                smpl_params = smpl_params_dict[frame_idx][person_id]['smplx_params']
 
                 with torch.no_grad():
                     body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
@@ -709,10 +687,7 @@ def run_jax_alignment(
                     vitpose_confidences_np[p_idx, f_idx] = pose2d_vitpose_confidences / bbox_area # weight by bbox area
                     # person_frame_mask_np[p_idx, f_idx] = 1.0
                     smpl_wholebody_joints_np[p_idx, f_idx] = smpl_joints[smpl_whole_body_joint_idx].copy()
-                    if use_smplx:
-                        init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'].cpu().numpy()
-                    else:
-                        init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['smpl_params']['init_root_trans'].cpu().numpy()
+                    init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'].cpu().numpy()
 
                 # Get SAM joints and confidence
                 human_data = human_params_per_frame_per_person[frame_idx][person_id]
@@ -1128,10 +1103,8 @@ def main(
     data_dir_postfix: str = "",
     bbox_dir: str = "",
     pose2d_dir: str = "",
-    smpl_dir: str = "",
-    out_dir: str = "./demo_data/output_megahunter_human_and_points",
-    use_smplx: bool = False,
     smplx_dir: str = "",
+    out_dir: str = "./demo_data/output_megahunter_human_and_points",
     use_g1_shape: bool = False,
     get_one_motion: bool = False,
     optimize_root_rotation: bool = True,
@@ -1144,19 +1117,16 @@ def main(
     top_k: int = 0,  # Renamed from max_humans, 0 means all humans
     vis: bool = False,
 ):
-    if smplx_dir:
-        use_smplx = True
-        multihuman = True # SMPL-X is only supported in multihuman mode
+    # SMPL-X is only supported in multihuman mode
+    multihuman = True
         
     if pattern == "":
         run_jax_alignment(
             world_env_path=world_env_path,
             bbox_dir=bbox_dir,
             pose2d_dir=pose2d_dir,
-            smpl_dir=smpl_dir,
-            out_dir=out_dir,
-            use_smplx=use_smplx,
             smplx_dir=smplx_dir,
+            out_dir=out_dir,
             get_one_motion=get_one_motion,
             use_g1_shape=use_g1_shape,
             multihuman=multihuman,
@@ -1188,7 +1158,7 @@ def main(
             cam_name = 'cam' + world_env_path.split(f'{sfm_method}_reconstruction_results_')[1].split('_cam')[1].split('_frame')[0]
             bbox_dir = osp.join(f"./demo_data/input_masks{data_dir_postfix}", video_dir_basename, cam_name, "json_data")
             pose2d_dir = osp.join(f"./demo_data/input_2d_poses{data_dir_postfix}", video_dir_basename, cam_name)
-            smpl_dir = osp.join(f"./demo_data/input_3d_meshes{data_dir_postfix}", video_dir_basename, cam_name)
+            smplx_dir = osp.join(f"./demo_data/input_3d_meshes{data_dir_postfix}", video_dir_basename, cam_name)
         
             # # Check if the output file already exists
             # video_name = osp.basename(world_env_path).split('.h5')[0]
@@ -1204,10 +1174,8 @@ def main(
                     world_env_path=world_env_path,
                     bbox_dir=bbox_dir,
                     pose2d_dir=pose2d_dir,
-                    smpl_dir=smpl_dir,
-                    out_dir=out_dir,
-                    use_smplx=use_smplx,
                     smplx_dir=smplx_dir,
+                    out_dir=out_dir,
                     get_one_motion=get_one_motion,
                     use_g1_shape=use_g1_shape,
                     multihuman=multihuman,

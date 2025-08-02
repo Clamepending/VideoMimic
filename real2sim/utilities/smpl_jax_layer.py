@@ -64,7 +64,13 @@ class SmplModel:
         # assert smpl_params["bs_type"].item() == b"lrotmin"
         valid_keys = ["f", "J_regressor", "kintree_table", "weights", "posedirs", "v_template", "shapedirs"]
         smpl_params["shapedirs"] = onp.array(smpl_params["shapedirs"], dtype=onp.float32)
-        smpl_params["J_regressor"] = onp.array(smpl_params["J_regressor"].toarray(), dtype=onp.float32)
+        
+        # Handle J_regressor - it might be sparse or dense
+        J_regressor = smpl_params["J_regressor"]
+        if hasattr(J_regressor, 'toarray'):
+            # It's a sparse matrix
+            J_regressor = J_regressor.toarray()
+        smpl_params["J_regressor"] = onp.array(J_regressor, dtype=onp.float32)
         
         smpl_params = {k: _normalize_dtype(v) for k, v in smpl_params.items() if k in valid_keys}
 
