@@ -153,7 +153,7 @@ def run_jax_alignment(
     max_humans: int = 5,
     vis: bool = False,
     use_motion_prob: bool = False,
-    num_iterations: int = 2,
+    num_iterations: int = 10, # was 300 but set to 10 for fast testing
     root_3d_trans_alignment_weight: float = 1.0,
     pose2d_alignment_weight: float = 500.0,
     smoothness_weight: float = 0.5,
