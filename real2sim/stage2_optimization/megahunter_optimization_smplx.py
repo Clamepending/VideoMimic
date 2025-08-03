@@ -64,7 +64,7 @@ import os, sys
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.dirname(current_dir)
 sys.path.append(project_root)
-
+from smplx.lbs import batch_rodrigues
 from utilities.smpl_jax_layer import SmplModel
 from visualization.optimization_results_visualization import (
     show_points_and_keypoints,
@@ -95,7 +95,7 @@ from stage2_optimization.megahunter_utils import (
     coco_main_body_skeleton,
     smpl_whole_body_joint_idx,
 )
-from stage2_optimization.megahunter_costs import optimize_world_and_humans
+from stage2_optimization.megahunter_costs_smplx import optimize_world_and_humans
 
 # Import robust data loading functions
 from stage2_optimization.megahunter_utils_robust import (
@@ -153,7 +153,7 @@ def run_jax_alignment(
     max_humans: int = 5,
     vis: bool = False,
     use_motion_prob: bool = False,
-    num_iterations: int = 300,
+    num_iterations: int = 2,
     root_3d_trans_alignment_weight: float = 1.0,
     pose2d_alignment_weight: float = 500.0,
     smoothness_weight: float = 0.5,
@@ -554,7 +554,27 @@ def run_jax_alignment(
             # transform the global orient to be in the world coordinate system
             global_orient_cam_rotmat = human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['global_orient']
 
-            global_orient_world_rotmat = cam2world[:3, :3] @ global_orient_cam_rotmat[0]
+            # Handle different tensor dimensions and convert axis-angle to rotation matrix if needed
+            if global_orient_cam_rotmat.dim() == 1:
+                # If it's a 1D tensor (3,), it's likely axis-angle format
+                # Convert axis-angle to rotation matrix
+                global_orient_cam_rotmat = batch_rodrigues(global_orient_cam_rotmat.unsqueeze(0)).squeeze(0)
+            elif global_orient_cam_rotmat.dim() == 2:
+                # If it's already a 2D tensor, check if it's (1, 3) or (3, 3)
+                if global_orient_cam_rotmat.shape[0] == 1:
+                    # If it's (1, 3), it's likely axis-angle format
+                    global_orient_cam_rotmat = batch_rodrigues(global_orient_cam_rotmat).squeeze(0)
+                elif global_orient_cam_rotmat.shape[0] == 3 and global_orient_cam_rotmat.shape[1] == 3:
+                    # If it's already (3, 3), use as is
+                    pass
+                else:
+                    # For other 2D cases, assume it's axis-angle and convert
+                    global_orient_cam_rotmat = batch_rodrigues(global_orient_cam_rotmat.unsqueeze(0)).squeeze(0)
+            else:
+                # If it's 3D (1, 3, 3), take the first element
+                global_orient_cam_rotmat = global_orient_cam_rotmat[0]
+
+            global_orient_world_rotmat = cam2world[:3, :3] @ global_orient_cam_rotmat
 
             human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['global_orient'] = global_orient_world_rotmat[None, :, :]
 
@@ -704,7 +724,15 @@ def run_jax_alignment(
                     init_global_orient_np[p_idx, f_idx] = global_orient.squeeze(0).detach().cpu().numpy()
 
                     smpl_betas_np[p_idx, f_idx] = smpl_params['betas']
-                    smpl_body_pose_np[p_idx, f_idx] = smpl_params['body_pose']
+                    
+                    # Convert body_pose from axis-angle to rotation matrices if needed
+                    body_pose = smpl_params['body_pose']
+                    if body_pose.shape == (21, 3):  # axis-angle format
+                        body_pose_tensor = torch.from_numpy(body_pose).to(device, dtype=torch.float32)
+                        body_pose_rotmat = batch_rodrigues(body_pose_tensor).cpu().numpy()  # (21, 3, 3)
+                        smpl_body_pose_np[p_idx, f_idx] = body_pose_rotmat
+                    else:
+                        smpl_body_pose_np[p_idx, f_idx] = body_pose
 
     # After the loops that populate smpl_joints_np, megasam_joints_np, joint_confidences_np, init_global_orient_np
     valid_mask = person_frame_mask_np.astype(np.float32)  # Create a mask of valid frames
