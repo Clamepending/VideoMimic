@@ -168,7 +168,7 @@ def run_jax_alignment(
     optimize_local_pose: bool = True,
     post_temporal_smoothing: bool = False,
     frame_missing_thr: int = 3,
-    smpl_model_path: str = "./assets/body_models/smplx/SMPLX_MALE.pkl",
+    smplx_model_path: str = "./assets/body_models/smplx/SMPLX_MALE.pkl",
     device: str = "cuda"
 ):
     """
@@ -368,7 +368,7 @@ def run_jax_alignment(
         for pid_ in person_ids:
             try:
                 human_init_per_frame[fidx][pid_] = dict(
-                    smpl_params=smpl_p[pid_]["smplx_params"],
+                    smpl_params=smpl_p[pid_],
                     pose2d_params=pose2d_p[pid_],
                     bbox_params=bbox_p[pid_],
                 )
@@ -398,7 +398,7 @@ def run_jax_alignment(
             )
             bbox = torch.tensor(entry["bbox_params"], device=device, dtype=torch.float32)
             smpl_param_t = {
-                k: torch.tensor(v, device=device, dtype=torch.float32)
+                k: torch.tensor(v, device=device, dtype=torch.float32) if v is not None else None
                 for k, v in entry["smpl_params"].items()
             }
 
@@ -519,22 +519,22 @@ def run_jax_alignment(
         human_params_per_person_transformed = {}
         human_params_per_person = human_params_per_frame_per_person[frame_idx]
         for person_id, person_info in human_params_per_person.items():
-            smpl_params = smpl_params_dict[frame_idx][person_id]['smplx_params']
+            smpl_params = smpl_params_dict[frame_idx][person_id]
 
             with torch.no_grad():
-                body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
-                global_orient = torch.from_numpy(smpl_params['global_orient']).to(device)
-                betas = torch.from_numpy(smpl_params['betas']).to(device)
+                body_pose = torch.from_numpy(smpl_params['body_pose']).to(device, dtype=torch.float32)
+                global_orient = torch.from_numpy(smpl_params['global_orient']).to(device, dtype=torch.float32)
+                betas = torch.from_numpy(smpl_params['betas']).to(device, dtype=torch.float32)
 
                 # Ensure batch dimension exists for smplx files that might not have it
-                if len(body_pose.shape) == 3: # (num_joints, 3, 3) -> (1, num_joints, 3, 3)
+                if len(body_pose.shape) == 2: # (num_joints, 3) -> (1, num_joints, 3)
                     body_pose = body_pose.unsqueeze(0)
-                if len(global_orient.shape) == 3: # (1, 3, 3) -> (1, 1, 3, 3)
+                if len(global_orient.shape) == 2: # (1, 3) -> (1, 1, 3)
                     global_orient = global_orient.unsqueeze(0)
                 if len(betas.shape) == 1: # (10) -> (1, 10)
                     betas = betas.unsqueeze(0)
             
-                smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
+                smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=True)
 
                 smpl_root_joint = smpl_output.joints[0, 0]
                 smpl_joints = smpl_output.joints[0] - smpl_root_joint[None, :3]
@@ -549,10 +549,7 @@ def run_jax_alignment(
             # transform the init_root_trans to be in the world coordinate system
             cam2world = im_poses_dict[frame_name]
             init_root_trans_world = cam2world[:3, :3] @ init_root_trans + cam2world[:3, 3]
-            if use_smplx:
-                smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'] = init_root_trans_world
-            else:
-                smpl_params_dict[frame_idx][person_id]['smpl_params']['init_root_trans'] = init_root_trans_world # (3,)
+            smpl_params_dict[frame_idx][person_id]['init_root_trans'] = init_root_trans_world
 
             # transform the global orient to be in the world coordinate system
             global_orient_cam_rotmat = human_params_per_frame_per_person[frame_idx][person_id]['smpl_params']['global_orient']
@@ -651,24 +648,24 @@ def run_jax_alignment(
                 person_id in human_params_per_frame_per_person[frame_idx]):
                 
                 # Get SMPL-X joints
-                smpl_params = smpl_params_dict[frame_idx][person_id]['smplx_params']
+                smpl_params = smpl_params_dict[frame_idx][person_id]
 
                 with torch.no_grad():
-                    body_pose = torch.from_numpy(smpl_params['body_pose']).to(device)
-                    global_orient = torch.from_numpy(smpl_params['global_orient']).to(device)
+                    body_pose = torch.from_numpy(smpl_params['body_pose']).to(device, dtype=torch.float32)
+                    global_orient = torch.from_numpy(smpl_params['global_orient']).to(device, dtype=torch.float32)
                     if known_betas is not None:
                         smpl_params['betas'] = known_betas[0]
 
-                    betas = torch.from_numpy(smpl_params['betas']).to(device)
+                    betas = torch.from_numpy(smpl_params['betas']).to(device, dtype=torch.float32)
                     
-                    if len(body_pose.shape) == 3:
+                    if len(body_pose.shape) == 2:
                         body_pose = body_pose.unsqueeze(0)
-                    if len(global_orient.shape) == 3:
+                    if len(global_orient.shape) == 2:
                         global_orient = global_orient.unsqueeze(0)
                     if len(betas.shape) == 1:
                         betas = betas.unsqueeze(0)
 
-                    smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=False)
+                    smpl_output = smpl_model(body_pose=body_pose, betas=betas, global_orient=global_orient, pose2rot=True)
 
                     smpl_root_joint = smpl_output.joints[0, 0].cpu().numpy()
                     smpl_joints = smpl_output.joints[0].cpu().numpy()
@@ -687,7 +684,7 @@ def run_jax_alignment(
                     vitpose_confidences_np[p_idx, f_idx] = pose2d_vitpose_confidences / bbox_area # weight by bbox area
                     # person_frame_mask_np[p_idx, f_idx] = 1.0
                     smpl_wholebody_joints_np[p_idx, f_idx] = smpl_joints[smpl_whole_body_joint_idx].copy()
-                    init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['smplx_params']['init_root_trans'].cpu().numpy()
+                    init_root_trans_np[p_idx, f_idx] = smpl_params_dict[frame_idx][person_id]['init_root_trans'].cpu().numpy()
 
                 # Get SAM joints and confidence
                 human_data = human_params_per_frame_per_person[frame_idx][person_id]
@@ -806,7 +803,7 @@ def run_jax_alignment(
     smpl_wholebody_joints = jnp.array(smpl_wholebody_joints_np)
 
     # Load SMPL jax model
-    smpl_model_jax = SmplModel.load(Path(smpl_model_path))
+    smpl_model_jax = SmplModel.load(Path(smplx_model_path))
     smpl_models_with_shape_jax = {}
     smpl_models_beta_mean = {}
     for p_idx, person_id in enumerate(person_ids):

@@ -172,7 +172,7 @@ def get_smplx_init_data_robust(
     found_person_ids = set()
     
     for frame_idx in frame_list:
-        pkl_path = osp.join(data_path, f"smplx_combined_{frame_idx:05d}.pkl")
+        pkl_path = osp.join(data_path, f"smplx_{frame_idx:05d}.pkl")
         
         if not osp.exists(pkl_path):
             if verbose:
@@ -202,10 +202,10 @@ def get_smplx_init_data_robust(
                 if person_id not in smpl_params_dict[frame_idx]:
                     missing_data[person_id].add(frame_idx)
                 else:
-                    params = smpl_params_dict[frame_idx][person_id]['smplx_params']
+                    params = smpl_params_dict[frame_idx][person_id]
                         
                     for key, val in params.items():
-                        if np.any(np.isnan(val)):
+                        if val is not None and hasattr(val, '__array__') and np.any(np.isnan(val)):
                             warnings.warn(f"NaN found in frame {frame_idx}, person {person_id}, param {key}")
                             missing_data[person_id].add(frame_idx)
                             break
@@ -251,7 +251,7 @@ def fill_missing_smplx_data(
             continue
         
         ref_frame = valid_frames[0]
-        ref_params = smpl_params_dict[ref_frame][person_id]['smplx_params']
+        ref_params = smpl_params_dict[ref_frame][person_id]
         
         for missing_frame in missing_data[person_id]:
             nearest_frame = min(valid_frames, key=lambda x: abs(x - missing_frame))
@@ -260,10 +260,8 @@ def fill_missing_smplx_data(
                 filled_dict[missing_frame] = {}
             
             filled_dict[missing_frame][person_id] = {
-                'smplx_params': {
-                    key: smpl_params_dict[nearest_frame][person_id]['smplx_params'][key].copy()
-                    for key in ref_params.keys()
-                }
+                key: smpl_params_dict[nearest_frame][person_id][key].copy()
+                for key in ref_params.keys()
             }
             
             if verbose:
