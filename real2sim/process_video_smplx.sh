@@ -79,42 +79,42 @@ if [ -n "$HEIGHT" ] && [ "$HEIGHT" != "0" ] && [ "$HEIGHT" != "-1" ]; then
     python stage2_optimization/optimize_smpl_shape_for_height.py --height "$HEIGHT" --output-dir "./demo_data/input_3d_meshes/${VIDEO_NAME}/cam01"
 fi
 
-# Step 2: Run MegaHunter (SMPL optimization)
-echo "Step 2: Running MegaHunter..."
+# Step 2: Run Hunter (SMPLX optimization)
+echo "Step 2: Running Hunter (SMPLX)..."
 if [ "$MEGAHUNTER_FLAGS" == "--use-g1-shape" ]; then
-    echo "python stage2_optimization/megahunter_optimization.py \
+    echo "python stage2_optimization/align_world_env_jax_apr18_SMPLX.py \
         --world-env-path \"$MEGASAM_OUTPUT\" \
         --bbox-dir \"./demo_data/input_masks/${VIDEO_NAME}/cam01/json_data\" \
         --pose2d-dir \"./demo_data/input_2d_poses/${VIDEO_NAME}/cam01\" \
-        --smpl-dir \"./demo_data/input_3d_meshes/${VIDEO_NAME}/cam01\" \
-        --out-dir \"./demo_data/output_smpl_and_points\" \
+        --smplx-dir \"./demo_data/input_smplx/${VIDEO_NAME}/cam01\" \
+        --out-dir \"./demo_data/output_smplx_and_points\" \
         $MEGAHUNTER_FLAGS"
 
-    python stage2_optimization/megahunter_optimization.py \
+    python stage2_optimization/align_world_env_jax_apr18_SMPLX.py \
         --world-env-path "$MEGASAM_OUTPUT" \
         --bbox-dir "./demo_data/input_masks/${VIDEO_NAME}/cam01/json_data" \
         --pose2d-dir "./demo_data/input_2d_poses/${VIDEO_NAME}/cam01" \
-        --smpl-dir "./demo_data/input_3d_meshes/${VIDEO_NAME}/cam01" \
-        --out-dir "./demo_data/output_smpl_and_points" \
-        $MEGAHUNTER_FLAGS
+        --smplx-dir "./demo_data/input_smplx/${VIDEO_NAME}/cam01" \
+        --out-dir "./demo_data/output_smplx_and_points" \
+        "$MEGAHUNTER_FLAGS"
 else
-    echo "python stage2_optimization/megahunter_optimization.py \
+    echo "python stage2_optimization/align_world_env_jax_apr18_SMPLX.py \
         --world-env-path \"$MEGASAM_OUTPUT\" \
         --bbox-dir \"./demo_data/input_masks/${VIDEO_NAME}/cam01/json_data\" \
         --pose2d-dir \"./demo_data/input_2d_poses/${VIDEO_NAME}/cam01\" \
-        --smpl-dir \"./demo_data/input_3d_meshes/${VIDEO_NAME}/cam01\" \
-        --out-dir \"./demo_data/output_smpl_and_points\""
+        --smplx-dir \"./demo_data/input_smplx/${VIDEO_NAME}/cam01\" \
+        --out-dir \"./demo_data/output_smplx_and_points\""
 
-    python stage2_optimization/megahunter_optimization.py \
+    python stage2_optimization/align_world_env_jax_apr18_SMPLX.py \
         --world-env-path "$MEGASAM_OUTPUT" \
         --bbox-dir "./demo_data/input_masks/${VIDEO_NAME}/cam01/json_data" \
         --pose2d-dir "./demo_data/input_2d_poses/${VIDEO_NAME}/cam01" \
-        --smpl-dir "./demo_data/input_3d_meshes/${VIDEO_NAME}/cam01" \
-        --out-dir "./demo_data/output_smpl_and_points"
+        --smplx-dir "./demo_data/input_smplx/${VIDEO_NAME}/cam01" \
+        --out-dir "./demo_data/output_smplx_and_points"
 fi
 
 # Get the MegaHunter output file
-MEGAHUNTER_OUTPUT="./demo_data/output_smpl_and_points/megahunter_megasam_reconstruction_results_${VIDEO_NAME}_cam01_frame_${START_FRAME}_${END_FRAME}_subsample_${SUBSAMPLE_FACTOR}.h5"
+MEGAHUNTER_OUTPUT="./demo_data/output_smplx_and_points/megahunter_megasam_reconstruction_results_${VIDEO_NAME}_cam01_frame_${START_FRAME}_${END_FRAME}_subsample_${SUBSAMPLE_FACTOR}.h5"
 
 if [ ! -f "$MEGAHUNTER_OUTPUT" ]; then
     echo "Error: Could not find MegaHunter output file"

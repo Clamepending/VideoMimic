@@ -1,11 +1,3 @@
-# Copyright (c) Berkeley VideoMimic team.
-# All rights reserved.
-# 
-# This source code is licensed under the license found in the
-# LICENSE file in the root directory of this source tree.
-# 
-# For questions or issues, please contact Hongsuk Choi (redstonepo@gmail.com)
-
 # -*- coding: utf-8 -*-
 # @Time    : 2024/10/14
 # @Author  : wenshao
@@ -28,9 +20,6 @@ from tqdm import tqdm
 from pathlib import Path
 from collections import defaultdict
 
-import sys
-sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
-
 os.environ['PYOPENGL_PLATFORM'] = 'egl'
 
 import trimesh
@@ -40,6 +29,9 @@ import torch
 import cv2
 
 from wilor_mini.pipelines.wilor_hand_pose3d_estimation_pipeline import WiLorHandPose3dEstimationPipeline
+import sys
+import os
+sys.path.append(os.path.join(os.path.dirname(__file__), '..'))
 from utilities.joint_names import COCO_WHOLEBODY_KEYPOINTS
 
 coco_wholebody_right_hand_joint_indices = list(range(COCO_WHOLEBODY_KEYPOINTS.index('right_hand_root'), COCO_WHOLEBODY_KEYPOINTS.index('right_pinky') + 1))
@@ -408,13 +400,14 @@ def compute_iou(bbox1, bbox2):
 
 def main(
     img_dir: str='./demo_data/input_images/arthur_tyler_pass_by_nov20/cam01', 
-    output_dir: str='./demo_data/input_3d_meshes/arthur_tyler_pass_by_nov20/cam01',
+    output_dir: str='./demo_data/mano/arthur_tyler_pass_by_nov20/cam01',
     pose2d_dir: str='./demo_data/input_2d_poses/arthur_tyler_pass_by_nov20/cam01',
     batch_size: int = 1,
     person_ids: list = [1, ],
     hand_bbox_thr: float = 0.7,
     vis: bool = False,
 ):
+    os.makedirs(output_dir, exist_ok=True)
     # Must run ViTPose first to get the hand bounding boxes and assign the correct person id!
 
     device = torch.device("cuda") if torch.cuda.is_available() else torch.device("cpu")
@@ -440,9 +433,11 @@ def main(
 
         # Retrieve the hand bbox from bbox_dir
         frame_idx = int(img_path.stem.split('_')[-1])
+        print(f"Processing image: {img_path}, frame_idx: {frame_idx}")
         pose2d_path = Path(pose2d_dir) / f'pose_{frame_idx:05d}.json'
         # if pose2d_path does not exist, continue
         if not pose2d_path.exists():
+            print(f"[SKIP] pose2d JSON not found for frame {frame_idx}: {pose2d_path}")
             continue
 
         with open(pose2d_path, 'r') as f:
@@ -454,7 +449,6 @@ def main(
 
             left_hand_joints = pose2d[coco_wholebody_left_hand_joint_indices]
             right_hand_joints = pose2d[coco_wholebody_right_hand_joint_indices]
-
 
             if left_hand_joints[:, 2].mean() > hand_bbox_thr:
                 # compute the bounding box from the hand joints
@@ -471,6 +465,8 @@ def main(
                 left_hand_bbox[3] = min(image.shape[0], left_hand_bbox[3])
 
                 hand_bbox_dict[person_id]['left_hand'] = left_hand_bbox
+            else:
+                print(f"[SKIP] Low left hand confidence for person {person_id} in frame {frame_idx}")
 
             if right_hand_joints[:, 2].mean() > hand_bbox_thr:
                 # compute the bounding box from the hand joints
@@ -487,7 +483,8 @@ def main(
                 right_hand_bbox[3] = min(image.shape[0], right_hand_bbox[3])
 
                 hand_bbox_dict[person_id]['right_hand'] = right_hand_bbox
-
+            else:
+                print(f"[SKIP] Low right hand confidence for person {person_id} in frame {frame_idx}")
 
         is_rights = []
         bboxes = []
@@ -502,11 +499,22 @@ def main(
                 bboxes.append(hand_bbox_dict[person_id]['left_hand'])
                 person_id_list.append(person_id)
 
+        if len(is_rights) == 0:
+            print(f"[SKIP] No valid hand bounding boxes for frame {frame_idx}")
+            continue
         assert len(is_rights) == len(bboxes) == len(person_id_list)
         bboxes = np.array(bboxes, dtype=np.float32)
+        
+        # print the inputs
+        print(f"Input bboxes: {bboxes}")
+        print(f"Input is_rights: {is_rights}")
+        print(f"Input person_id_list: {person_id_list}")
 
         outputs = pipe.predict_with_bboxes(image, bboxes=bboxes, is_rights=is_rights)
 
+        if len(outputs) == 0:
+            print(f"[SKIP] No outputs from pipeline for frame {frame_idx}")
+            continue
 
         assert len(outputs) == len(bboxes)
 
