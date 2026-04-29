@@ -21,7 +21,7 @@ from typing import Dict, Any, Tuple
 # Add the root directory to the path
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from utilities.joint_names import SMPL_45_KEYPOINTS
+from utilities.joint_names import SMPL_45_KEYPOINTS, ORIGINAL_SMPLX_JOINT_NAMES
 
 
 # -------------------------------------------------------------------------- #
@@ -182,7 +182,8 @@ def apply_gravity_calibration(
     gender: str = 'male',
     is_megasam: bool = True,
     multihuman: bool = False,
-    vis: bool = False
+    vis: bool = False,
+    is_smplx: bool = False
 ) -> None:
     """
     Apply gravity calibration to megahunter optimization results and save calibrated version.
@@ -195,6 +196,7 @@ def apply_gravity_calibration(
         is_megasam: Whether using MegaSam reconstruction
         multihuman: Whether to process multiple humans
         vis: Whether to visualize results
+        is_smplx: Whether using SMPLx model
     """
     # Create output directory
     output_dir = Path(out_dir)
@@ -242,49 +244,169 @@ def apply_gravity_calibration(
     smpl_global_orient_in_world_dict = {}
     
     for person_id in person_id_list:
-        # Create SMPL model
-        smpl_batch_layer_dict[person_id] = smplx.create(
-            model_path='./assets/body_models',
-            model_type='smpl',
-            gender=gender,
-            num_betas=10,
-            batch_size=len(human_params_in_world[person_id]['body_pose'])
-        ).to(device)
+        print(f"\n=== Processing person {person_id} ===")
+        
+        if is_smplx:
+            print("Creating SMPL-X model...")
+            smpl_batch_layer_dict[person_id] = smplx.create(
+                model_path='./assets/body_models',
+                model_type='smplx',
+                gender=gender,
+                num_betas=10,
+                batch_size=len(human_params_in_world[person_id]['body_pose']),
+                use_pca=False,  # Use rotation matrices instead of PCA
+                flat_hand_mean=True,
+                use_face_contour=True
+            ).to(device)
+            print(f"SMPL-X model created with batch_size: {len(human_params_in_world[person_id]['body_pose'])}")
+            
+
+        else:
+            # Create SMPL model
+            print("Creating SMPL model...")
+            smpl_batch_layer_dict[person_id] = smplx.create(
+                model_path='./assets/body_models',
+                model_type='smpl',
+                gender=gender,
+                num_betas=10,
+                batch_size=len(human_params_in_world[person_id]['body_pose'])
+            ).to(device)
         
         # Get SMPL parameters
-        num_frames = human_params_in_world[person_id]['body_pose'].shape[0]  # (T, 23, 3, 3)
+        num_frames = human_params_in_world[person_id]['body_pose'].shape[0]  # (T, 23, 3, 3) for SMPL, (T, 21, 3, 3) for SMPL-X
+        print(f"Number of frames: {num_frames}")
+        print(f"Body pose shape: {human_params_in_world[person_id]['body_pose'].shape}")
+        
         smpl_betas = torch.from_numpy(human_params_in_world[person_id]['betas']).to(device)  # (10,) or (T, 10)
+        print(f"Betas shape: {smpl_betas.shape}")
         if smpl_betas.ndim == 1:
             smpl_betas = smpl_betas.repeat(num_frames, 1)  # (T, 10)
+            print(f"Betas after repeat shape: {smpl_betas.shape}")
         
-        # Get SMPL outputs
-        smpl_output_batch = smpl_batch_layer_dict[person_id](
-            body_pose=torch.from_numpy(human_params_in_world[person_id]['body_pose']).to(device),  # (T, 23, 3, 3)
-            betas=smpl_betas,  # (T, 10)
-            global_orient=torch.from_numpy(human_params_in_world[person_id]['global_orient']).to(device),  # (T, 1, 3, 3)
-            pose2rot=False
-        )
+        # Prepare SMPL-X specific parameters if using SMPL-X
+        if is_smplx:
+            print("\n=== SMPL-X Parameter Debug ===")
+            print(f"Available parameters in data: {list(human_params_in_world[person_id].keys())}")
+            
+            # SMPL-X has additional parameters for hands and face
+            smplx_kwargs = {
+                'body_pose': torch.from_numpy(human_params_in_world[person_id]['body_pose']).to(device),  # (T, 21, 3, 3)
+                'betas': smpl_betas,  # (T, 10)
+                'global_orient': torch.from_numpy(human_params_in_world[person_id]['global_orient']).to(device),  # (T, 1, 3, 3)
+                'pose2rot': True  # Changed from False to True for SMPL-X
+            }
+            
+            print(f"Body pose tensor shape: {smplx_kwargs['body_pose'].shape}")
+            print(f"Betas tensor shape: {smplx_kwargs['betas'].shape}")
+            print(f"Global orient tensor shape: {smplx_kwargs['global_orient'].shape}")
+            
+            # Check if pose parameters need reshaping for SMPL-X
+            body_pose = smplx_kwargs['body_pose']
+            print(f"Body pose original shape: {body_pose.shape}")
+            print(f"Expected SMPL-X body pose: 21 joints, got: {body_pose.shape[1] if len(body_pose.shape) > 1 else 'unknown'}")
+            
+            # Convert SMPL pose (23 joints) to SMPL-X pose (21 joints) if needed
+            if body_pose.shape[1] == 23:  # SMPL format
+                print("Converting SMPL pose (23 joints) to SMPL-X pose (21 joints)...")
+                # SMPL-X removes the 2 extra joints from SMPL
+                # Remove joints 22 and 23 (last two joints in SMPL)
+                body_pose_smplx = body_pose[:, :21, :, :]  # Keep first 21 joints
+                smplx_kwargs['body_pose'] = body_pose_smplx
+                print(f"Converted body pose shape: {body_pose_smplx.shape}")
+            elif body_pose.shape[1] == 21:  # Already SMPL-X format
+                print("Body pose already in SMPL-X format (21 joints)")
+            else:
+                print(f"Warning: Unexpected body pose shape: {body_pose.shape}")
+            
+            # Add hand poses if available
+            if 'left_hand_pose' in human_params_in_world[person_id]:
+                left_hand_pose = torch.from_numpy(human_params_in_world[person_id]['left_hand_pose']).to(device)
+                smplx_kwargs['left_hand_pose'] = left_hand_pose
+                print(f"Left hand pose shape: {left_hand_pose.shape}")
+            else:
+                print("No left_hand_pose found in data")
+                
+            if 'right_hand_pose' in human_params_in_world[person_id]:
+                right_hand_pose = torch.from_numpy(human_params_in_world[person_id]['right_hand_pose']).to(device)
+                smplx_kwargs['right_hand_pose'] = right_hand_pose
+                print(f"Right hand pose shape: {right_hand_pose.shape}")
+            else:
+                print("No right_hand_pose found in data")
+            
+            # Add face expression if available
+            if 'expression' in human_params_in_world[person_id]:
+                expression = torch.from_numpy(human_params_in_world[person_id]['expression']).to(device)
+                smplx_kwargs['expression'] = expression
+                print(f"Expression shape: {expression.shape}")
+            else:
+                print("No expression found in data")
+            
+            # Add jaw pose if available
+            if 'jaw_pose' in human_params_in_world[person_id]:
+                jaw_pose = torch.from_numpy(human_params_in_world[person_id]['jaw_pose']).to(device)
+                smplx_kwargs['jaw_pose'] = jaw_pose
+                print(f"Jaw pose shape: {jaw_pose.shape}")
+            else:
+                print("No jaw_pose found in data")
+            
+            print(f"\nSMPL-X kwargs keys: {list(smplx_kwargs.keys())}")
+            
+            # Get SMPL-X outputs
+            print("Calling SMPL-X model...")
+            smpl_output_batch = smpl_batch_layer_dict[person_id](**smplx_kwargs)
+        else:
+            # Get SMPL outputs
+            print("Calling SMPL model...")
+            smpl_output_batch = smpl_batch_layer_dict[person_id](
+                body_pose=torch.from_numpy(human_params_in_world[person_id]['body_pose']).to(device),  # (T, 23, 3, 3)
+                betas=smpl_betas,  # (T, 10)
+                global_orient=torch.from_numpy(human_params_in_world[person_id]['global_orient']).to(device),  # (T, 1, 3, 3)
+                pose2rot=False
+            )
         
         # Process joints and vertices
-        smpl_joints = smpl_output_batch['joints']  # (T, 45, 3)
+        print(f"\n=== Output Debug ===")
+        smpl_joints = smpl_output_batch['joints']  # (T, 45, 3) for SMPL, (T, 144, 3) for SMPL-X
+        print(f"Joints shape: {smpl_joints.shape}")
         smpl_root_joint = smpl_joints[:, 0:1, :]  # (T, 1, 3)
-        smpl_verts = smpl_output_batch['vertices'] - smpl_root_joint + torch.from_numpy(human_params_in_world[person_id]['root_transl']).to(device)  # (T, 6890, 3)
+        print(f"Root joint shape: {smpl_root_joint.shape}")
+        
+        # Get vertex count based on model type
+        if is_smplx:
+            # SMPL-X has more vertices (10475 vs 6890 for SMPL)
+            vert_count = smpl_output_batch['vertices'].shape[1]  # 10475 for SMPL-X
+            print(f"Vertex count: {vert_count}")
+        else:
+            vert_count = 6890  # SMPL vertex count
+            print(f"Vertex count: {vert_count}")
+            
+        smpl_verts = smpl_output_batch['vertices'] - smpl_root_joint + torch.from_numpy(human_params_in_world[person_id]['root_transl']).to(device)  # (T, V, 3)
+        print(f"Vertices shape: {smpl_verts.shape}")
         
         # Store rotated joints and vertices
-        joints = smpl_joints.detach().cpu().numpy() - smpl_root_joint.detach().cpu().numpy() + human_params_in_world[person_id]['root_transl']  # (T, 45, 3)
-        joints = (joints @ world_rotation.T * world_scale_factor).astype(np.float32)  # (T, 45, 3)
+        joints = smpl_joints.detach().cpu().numpy() - smpl_root_joint.detach().cpu().numpy() + human_params_in_world[person_id]['root_transl']  # (T, J, 3)
+        print(f"Processed joints shape: {joints.shape}")
+        joints = (joints @ world_rotation.T * world_scale_factor).astype(np.float32)  # (T, J, 3)
         smpl_joints3d_in_world_dict[person_id] = joints
         smpl_global_orient_in_world_dict[person_id] = (world_rotation @ human_params_in_world[person_id]['global_orient']).astype(np.float32)  # (3, 3) @ (T, 1, 3, 3) -> (T, 1, 3, 3)
         
-        verts = smpl_verts.detach().cpu().numpy() @ world_rotation.T * world_scale_factor  # (T, 6890, 3)
+        verts = smpl_verts.detach().cpu().numpy() @ world_rotation.T * world_scale_factor  # (T, V, 3)
+        print(f"Processed vertices shape: {verts.shape}")
         human_verts_in_world_dict[person_id] = verts.astype(np.float32)
     
-    # Save calibrated keypoints
+    # Save calibrated keypoints with appropriate joint names
+    if is_smplx:
+        # Use SMPL-X joint names for the first 45 joints (core body joints)
+        joint_names = ORIGINAL_SMPLX_JOINT_NAMES[:45]  # First 45 joints are the core body joints
+    else:
+        joint_names = SMPL_45_KEYPOINTS
+    
     keypoints_output = {
         'root_orient': smpl_global_orient_in_world_dict,
         'joints': smpl_joints3d_in_world_dict,
-        'joint_names': SMPL_45_KEYPOINTS,
-        'world_rotation': world_rotation # (gravity_world)T(prev_world)
+        'joint_names': joint_names,
+        'world_rotation': world_rotation, # (gravity_world)T(prev_world)
+        'is_smplx': is_smplx
     }
     
     # Save keypoints
